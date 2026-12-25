@@ -355,6 +355,8 @@ class FakeSite:
         self.status = 200
         self.webhook_status = 204
         self.reject_path = ""  # a path that always 500s, for multi-channel tests
+        self.shop_shows: list[dict] = []
+        self.shop_status = 200
         self.posts: list[dict] = []
         self.headers: list[dict] = []
         site = self
@@ -364,6 +366,20 @@ class FakeSite:
                 pass
 
             def do_GET(self):
+                if self.path.startswith("/ajax/getShowsForCinemas"):
+                    body = json.dumps({"shows": site.shop_shows}).encode()
+                    self.send_response(site.shop_status)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if "/TICKET/" in self.path:
+                    body = b"<script>var s = {cinemaPath:'kino-ort/palast'};</script>"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if site.status != 200:
                     self.send_response(site.status)
                     self.end_headers()
@@ -421,6 +437,7 @@ def site():
 def watcher(site, tmp_path):
     config = n.Config(
         target_url=site.page_url,
+        check_booking=False,
         webhook_url=site.webhook_url,
         interval=15,
         state_file=tmp_path / "state.json",
@@ -557,7 +574,8 @@ def test_to_plain_text(markup, plain):
 
 
 def test_notifier_fans_out_to_every_channel(site):
-    session = n.build_session(n.Config(target_url=site.page_url, http_retries=0))
+    session = n.build_session(n.Config(target_url=site.page_url,
+        check_booking=False, http_retries=0))
     notifier = n.Notifier(
         [
             n.DiscordChannel(session, site.webhook_url, attempts=1),
@@ -569,7 +587,8 @@ def test_notifier_fans_out_to_every_channel(site):
 
 
 def test_ntfy_payload_shape(site):
-    session = n.build_session(n.Config(target_url=site.page_url, http_retries=0))
+    session = n.build_session(n.Config(target_url=site.page_url,
+        check_booking=False, http_retries=0))
     channel = n.NtfyChannel(session, site.webhook_url, "my-topic", attempts=1)
     channel.send(
         "🎯 **Die Odyssee** — [22:00](<https://x/ticket.html>)",
@@ -586,26 +605,30 @@ def test_ntfy_payload_shape(site):
 
 
 def test_ntfy_uses_normal_priority_for_ordinary_alerts(site):
-    session = n.build_session(n.Config(target_url=site.page_url, http_retries=0))
+    session = n.build_session(n.Config(target_url=site.page_url,
+        check_booking=False, http_retries=0))
     n.NtfyChannel(session, site.webhook_url, "t", attempts=1).send("hi")
     assert site.posts[0]["priority"] == 3
 
 
 def test_ntfy_sends_auth_token_when_configured(site):
-    session = n.build_session(n.Config(target_url=site.page_url, http_retries=0))
+    session = n.build_session(n.Config(target_url=site.page_url,
+        check_booking=False, http_retries=0))
     n.NtfyChannel(session, site.webhook_url, "t", token="tk_secret", attempts=1).send("hi")
     assert site.headers[-1].get("Authorization") == "Bearer tk_secret"
 
 
 def test_ntfy_omits_auth_header_without_a_token(site):
-    session = n.build_session(n.Config(target_url=site.page_url, http_retries=0))
+    session = n.build_session(n.Config(target_url=site.page_url,
+        check_booking=False, http_retries=0))
     n.NtfyChannel(session, site.webhook_url, "t", attempts=1).send("hi")
     assert "Authorization" not in site.headers[-1]
 
 
 def test_one_working_channel_is_enough(site, caplog):
     """A broken channel must not make the caller retry and spam the good one."""
-    session = n.build_session(n.Config(target_url=site.page_url, http_retries=0))
+    session = n.build_session(n.Config(target_url=site.page_url,
+        check_booking=False, http_retries=0))
     working = n.DiscordChannel(session, site.webhook_url, attempts=1)
     broken = n.DiscordChannel(session, f"http://127.0.0.1:{site.port}/dead", attempts=1)
     broken.name = "broken"
@@ -616,22 +639,25 @@ def test_one_working_channel_is_enough(site, caplog):
 
 
 def test_all_channels_failing_is_a_failure(site):
-    session = n.build_session(n.Config(target_url=site.page_url, http_retries=0))
+    session = n.build_session(n.Config(target_url=site.page_url,
+        check_booking=False, http_retries=0))
     site.webhook_status = 500
     channel = n.DiscordChannel(session, site.webhook_url, attempts=1)
     assert n.Notifier([channel]).send("hello") is False
 
 
 def test_from_config_builds_the_configured_channels(site):
-    session = n.build_session(n.Config(target_url=site.page_url, http_retries=0))
+    session = n.build_session(n.Config(target_url=site.page_url,
+        check_booking=False, http_retries=0))
     both = n.Config(
-        target_url=site.page_url, webhook_url=site.webhook_url, ntfy_topic="t"
+        target_url=site.page_url,
+        check_booking=False, webhook_url=site.webhook_url, ntfy_topic="t"
     )
     assert [c.name for c in n.Notifier.from_config(both, session).channels] == [
         "Discord",
         "ntfy",
     ]
-    ntfy_only = n.Config(target_url=site.page_url, ntfy_topic="t")
+    ntfy_only = n.Config(target_url=site.page_url, check_booking=False, ntfy_topic="t")
     assert [c.name for c in n.Notifier.from_config(ntfy_only, session).channels] == ["ntfy"]
 
 
@@ -645,6 +671,7 @@ def date_watcher(site, tmp_path):
     """Watches 09.08. (in week 2 of the fixture) plus a date that never comes."""
     config = n.Config(
         target_url=site.page_url,
+        check_booking=False,
         webhook_url=site.webhook_url,
         watch_dates=("2026-08-09", "2026-08-22"),
         mention="@everyone",
@@ -751,6 +778,7 @@ def test_watched_date_alerts_again_if_it_disappears_and_returns(date_watcher, si
 def test_watched_date_already_listed_at_baseline_alerts(site, tmp_path):
     config = n.Config(
         target_url=site.page_url,
+        check_booking=False,
         webhook_url=site.webhook_url,
         watch_dates=("2026-08-08",),  # already in week 1
         state_file=tmp_path / "state.json",
@@ -807,6 +835,7 @@ def test_health_file_is_touched_after_a_successful_check(site, tmp_path):
     health = tmp_path / "sub" / "health"
     config = n.Config(
         target_url=site.page_url,
+        check_booking=False,
         webhook_url=site.webhook_url,
         state_file=tmp_path / "state.json",
         health_file=health,
@@ -831,6 +860,7 @@ def test_health_file_is_optional(watcher):
 def test_dry_run_never_posts(site, tmp_path):
     config = n.Config(
         target_url=site.page_url,
+        check_booking=False,
         webhook_url=site.webhook_url,
         state_file=tmp_path / "state.json",
         http_retries=0,
@@ -840,3 +870,134 @@ def test_dry_run_never_posts(site, tmp_path):
     watcher = n.Watcher(config, n.Notifier.from_config(config, session, dry_run=True), session)
     watcher.check()
     assert site.posts == []
+
+
+# --------------------------------------------------------------------------
+# showtimes that only the ticket shop lists so far
+# --------------------------------------------------------------------------
+
+IMAX_HALL = 10241
+
+
+def _shop_show(show_id, starts_at, hall=IMAX_HALL, language=None, movie="99061", in_future=True):
+    flags = [{"category": "technology", "name": "IMAX", "code": "imax"}]
+    if language:
+        flags.append({"category": "language", "name": language, "code": language})
+    return {
+        "id": show_id,
+        "movieId": movie,
+        "auditoriumId": hall,
+        "date": starts_at[:10],
+        "time": starts_at[11:16],
+        "timestamp": (time.time() + (3600 if in_future else -3600)) * 1000,
+        "flags": flags,
+    }
+
+
+def _listed_shows() -> list[dict]:
+    """The shop's view of the showtimes that the film page lists."""
+
+    def shows(title, version_language, **kwargs):
+        page = n.parse_page(PAGE_HTML, BASE_URL, title, version_language)
+        return [_shop_show(n._ticket_id(s.url), s.starts_at, **kwargs) for s in page.showings]
+
+    return [
+        *shows("IMAX", "Deutsch"),
+        *shows("IMAX (Originalversion)", "Originalsprache", language="original"),
+        *shows("Standardfassung", "Deutsch", hall=6905),
+    ]
+
+
+@pytest.fixture
+def shop_watcher(site, tmp_path):
+    shop_url = f"http://127.0.0.1:{site.port}".encode()
+    site.body = PAGE_BYTES.replace(b"https://tickets.traumpalast.de", shop_url)
+    site.shop_shows = _listed_shows()
+    config = n.Config(
+        target_url=site.page_url,
+        webhook_url=site.webhook_url,
+        watch_dates=("2099-08-14",),
+        state_file=tmp_path / "state.json",
+        notify_on_start=False,
+        failure_alert_after=2,
+        http_retries=0,
+        http_backoff=0,
+        notify_attempts=1,
+        notify_retry_delay=0,
+    )
+    session = n.build_session(config)
+    return n.Watcher(config, n.Notifier.from_config(config, session), session)
+
+
+def test_unlisted_showtime_in_the_shop_alerts(shop_watcher, site):
+    shop_watcher.check()
+    assert site.posts == []
+
+    site.shop_shows.append(_shop_show("9000001", "2099-08-14T19:00:00"))
+    shop_watcher.check()
+    assert len(site.posts) == 1
+    assert "now bookable" in site.contents()[0]
+    assert "/kino-ort/palast/vorstellung/9000001?mode=widget" in site.contents()[0]
+
+    shop_watcher.check()
+    assert len(site.posts) == 1  # announced once
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"language": "original"},
+        {"hall": 6905},
+        {"movie": "1"},
+        {"in_future": False},
+    ],
+)
+def test_other_shop_shows_are_ignored(shop_watcher, site, other):
+    shop_watcher.check()
+    site.shop_shows.append(_shop_show("9000001", "2099-08-14T19:00:00", **other))
+    shop_watcher.check()
+    assert site.posts == []
+
+
+def test_shop_outage_warns_once_and_does_not_repeat_alerts(shop_watcher, site):
+    site.shop_shows.append(_shop_show("9000001", "2099-08-14T19:00:00"))
+    shop_watcher.check()
+    site.posts.clear()
+
+    site.shop_status = 500
+    for _ in range(4):
+        shop_watcher.check()
+    assert len(site.posts) == 1
+    assert "ticket shop cannot be checked" in site.contents()[0]
+    assert "2099-08-14T19:00:00" in shop_watcher.state.showings
+
+    site.shop_status = 200
+    shop_watcher.check()
+    assert len(site.posts) == 2
+    assert "again" in site.contents()[1]
+
+
+def test_film_page_still_alerts_during_a_shop_outage(shop_watcher, site):
+    full_page, site.body = site.body, PAGE_WEEK_1
+    site.shop_status = 500
+    shop_watcher.check()
+    site.posts.clear()
+    site.body = full_page
+    shop_watcher.check()
+    assert any("5 new" in c for c in site.contents())
+
+
+def test_unrecognisable_version_is_an_error():
+    page = n.parse_page(PAGE_HTML, BASE_URL, "IMAX", "Deutsch")
+    with pytest.raises(n.BookingError):
+        n.match_booking_shows(page, [_shop_show("1", "2099-08-14T19:00:00")])
+
+
+def test_push_for_an_unlisted_showtime_opens_the_shop(shop_watcher, site):
+    shop_watcher.notifier = n.Notifier(
+        [n.NtfyChannel(shop_watcher.session, f"http://127.0.0.1:{site.port}", "t", attempts=1)]
+    )
+    shop_watcher.check()
+    site.shop_shows.append(_shop_show("9000002", "2099-08-15T19:00:00"))
+    shop_watcher.check()
+    assert site.posts[0]["click"].endswith("/vorstellung/9000002?mode=widget")

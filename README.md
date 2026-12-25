@@ -14,7 +14,7 @@ The cinema publishes the next two weeks of showtimes in batches, usually on
 Mondays, and a film page mixes several versions (`Standardfassung`, `IMAX`,
 `Originalversion`, `IMAX (Originalversion)`, ...). Refreshing that page by hand
 to catch the one version and the few dates you care about is tedious. This
-watcher polls the page, compares the showtimes of exactly that version with the
+watcher polls the page and the ticket shop behind it, compares the showtimes of exactly that version with the
 ones it has already seen, and posts only the difference.
 
 ## What an alert looks like
@@ -45,6 +45,9 @@ A date you are trying to book (`WATCH_DATES`) gets its own alert, with a
 - **Exact version matching.** The `<h4 class="version">` heading is matched on
   title *and* language line, so `VERSION_TITLE=IMAX` never picks up
   `IMAX (Originalversion)`.
+- **Early showtimes.** The cinema's ticket shop (kinoheld) lists showtimes, and
+  sells seats for them, days before the film page shows them. The watcher checks
+  both, so an alert does not wait for the film page.
 - **Only the diff.** Showtimes are keyed by start time and persisted to a state
   file, so restarts and changed ticket IDs do not cause duplicate alerts.
 - **Watched dates.** A watched date is announced the first time it appears on
@@ -138,6 +141,7 @@ list.
 | `HEALTH_FILE` | — | Touched after each successful check, for the Docker healthcheck |
 | `NOTIFY_ON_START` | `true` | Post a summary of what is listed on startup |
 | `NOTIFY_SOLD_OUT_CHANGES` | `true` | Also report showtimes going back on sale |
+| `CHECK_BOOKING` | `true` | Also check the ticket shop for showtimes the film page does not list yet |
 | `FAILURE_ALERT_AFTER` | `3` | Consecutive failures before a warning is posted |
 | `MAX_BACKOFF` | `1800` | Cap for the backoff after failures, in seconds |
 | `REQUEST_TIMEOUT` | `20` | HTTP timeout in seconds |
@@ -176,7 +180,8 @@ python notifier.py --verbose       # debug logging
 flowchart LR
     A[Poll film page<br/>every CHECK_INTERVAL] --> B[Decode HTML<br/>utf-8 / cp1252]
     B --> C["Find h4.version matching<br/>VERSION_TITLE + VERSION_LANGUAGE"]
-    C --> D[Diff showtimes against<br/>state.json]
+    C --> S["Add showtimes that only<br/>the ticket shop lists"]
+    S --> D[Diff showtimes against<br/>state.json]
     D -->|new / watched date /<br/>back on sale| E[Notifier]
     E --> F[Discord webhook]
     E --> G[ntfy push]
@@ -189,7 +194,8 @@ healthcheck marks the container unhealthy once that file is older than five
 polling intervals.
 
 Everything lives in a single module, [`notifier.py`](notifier.py):
-`parse_page` extracts the showings of the configured version, `diff` compares
+`parse_page` extracts the showings of the configured version, `BookingShop` adds
+the ones that only the ticket shop lists, `diff` compares
 them with the persisted `State`, and `Watcher.check` decides which alerts to send
 through `Notifier`, which fans out to the `DiscordChannel` and `NtfyChannel`.
 
@@ -203,6 +209,12 @@ through `Notifier`, which fans out to the `DiscordChannel` and `NtfyChannel`.
   sends cp1252; the page is decoded defensively rather than trusting either.
 - **Missing version.** If the version disappears from the page (e.g. the film
   stops running in IMAX), that is logged once and nothing is announced.
+- **Matching versions in the ticket shop.** The shop does not label IMAX shows
+  reliably. The watcher looks up the showtimes that the film page lists and takes
+  every other show with the same film, hall and language. Until the film page
+  lists at least one showtime of the version, the shop cannot be matched.
+- **Ticket shop outages.** If the shop cannot be read, the film page is still
+  checked, and one warning is sent after `FAILURE_ALERT_AFTER` failures.
 - **Tied to one site's markup.** Parsing relies on Traumpalast's
   `h4.version` / `.day-time` / `<time datetime>` structure. A redesign of the
   site will break it; the test fixture makes such a break easy to spot.

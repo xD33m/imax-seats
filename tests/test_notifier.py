@@ -11,6 +11,7 @@ import json
 import re
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -985,6 +986,53 @@ def test_film_page_still_alerts_during_a_shop_outage(shop_watcher, site):
     site.body = full_page
     shop_watcher.check()
     assert any("5 new" in c for c in site.contents())
+
+
+def test_only_watch_dates_needs_a_date(env):
+    env.setenv("ONLY_WATCH_DATES", "true")
+    with pytest.raises(n.ConfigError, match="ONLY_WATCH_DATES"):
+        n.Config.from_env()
+    env.setenv("WATCH_DATES", "24.01.2027")
+    assert n.Config.from_env().only_watch_dates
+
+
+def test_only_watch_dates_silences_other_dates(shop_watcher, site):
+    shop_watcher.config = replace(shop_watcher.config, only_watch_dates=True)
+    shop_watcher.notifier = n.Notifier(
+        [n.NtfyChannel(shop_watcher.session, f"http://127.0.0.1:{site.port}", "t", attempts=1)]
+    )
+    shop_watcher.check()
+    site.shop_shows.append(_shop_show("9000001", "2099-08-15T19:00:00"))
+    shop_watcher.check()
+    assert site.posts == []
+
+    # first showtime on the wanted date, then a second one later
+    for show_id, hour in (("9000002", 15), ("9000003", 19)):
+        site.shop_shows.append(_shop_show(show_id, f"2099-08-14T{hour}:00:00"))
+        shop_watcher.check()
+        assert site.posts[-1]["priority"] == 5
+        assert site.posts[-1]["click"].endswith(f"/vorstellung/{show_id}?mode=widget")
+    assert len(site.posts) == 2
+
+
+def test_only_watch_dates_back_on_sale(shop_watcher, site):
+    shop_watcher.config = replace(shop_watcher.config, only_watch_dates=True)
+    shop_watcher.notifier = n.Notifier(
+        [n.NtfyChannel(shop_watcher.session, f"http://127.0.0.1:{site.port}", "t", attempts=1)]
+    )
+    site.shop_shows += [
+        _shop_show("9000001", "2099-08-15T19:00:00"),
+        _shop_show("9000002", "2099-08-14T19:00:00"),
+    ]
+    shop_watcher.check()
+    site.posts.clear()
+    for known in shop_watcher.state.showings.values():
+        known["sold_out"] = True
+    shop_watcher.check()
+    assert len(site.posts) == 1
+    assert site.posts[0]["priority"] == 5
+    assert "15.08." not in site.posts[0]["message"]
+    assert site.posts[0]["click"].endswith("/vorstellung/9000002?mode=widget")
 
 
 def test_unrecognisable_version_is_an_error():

@@ -121,6 +121,7 @@ class Config:
     watch_dates: tuple[str, ...] = ()  # ISO dates that get their own loud alert
     only_watch_dates: bool = False  # stay silent about every other date
     mention: str = ""  # prepended to watched-date alerts, e.g. "@everyone"
+    alert_note: str = ""  # reminder shown in the loud alerts
     interval: int = 120
     max_backoff: int = 1800
     timeout: int = 20
@@ -172,6 +173,7 @@ class Config:
             watch_dates=watch_dates,
             only_watch_dates=only_watch_dates,
             mention=_env_str("MENTION"),
+            alert_note=_env_str("ALERT_NOTE"),
             interval=_env_int("CHECK_INTERVAL", 120, minimum=15),
             max_backoff=_env_int("MAX_BACKOFF", 1800, minimum=15),
             timeout=_env_int("REQUEST_TIMEOUT", 20, minimum=1),
@@ -784,6 +786,10 @@ class Watcher:
         language = self.config.version_language
         return f"{self.config.version_title}{f' ({language})' if language else ''}"
 
+    @property
+    def note_line(self) -> str:
+        return f"{self.config.alert_note}\n" if self.config.alert_note else ""
+
     def add_booking_showings(self, snapshot: PageSnapshot) -> None:
         """Add the showtimes that only the ticket shop lists so far.
 
@@ -896,6 +902,7 @@ class Watcher:
             other_added = [s for s in other_added if s.date in watch_dates]
             back_on_sale = [s for s in back_on_sale if s.date in watch_dates]
         mention = f"{self.config.mention} " if urgent and self.config.mention else ""
+        note = self.note_line if urgent else ""
         if other_added:
             LOG.info(
                 "%d new showtime(s): %s", len(other_added), [s.starts_at for s in other_added]
@@ -905,7 +912,7 @@ class Watcher:
                 (
                     chunk_message(
                         f"{mention}🎬 **{snapshot.film_title}** — {len(other_added)} new "
-                        f"{self.target_label} showtime{plural}!\n{self.config.target_url}",
+                        f"{self.target_label} showtime{plural}!\n{note}{self.config.target_url}",
                         format_showings(other_added, watch_dates),
                     ),
                     f"{len(other_added)} new {self.target_label} showtime{plural}",
@@ -921,7 +928,8 @@ class Watcher:
             batches.append(
                 (
                     chunk_message(
-                        f"{mention}🎟️ Back on sale — **{snapshot.film_title}** ({self.target_label}):",
+                        f"{mention}🎟️ Back on sale — **{snapshot.film_title}** ({self.target_label}):"
+                        f"\n{note}".rstrip(),
                         format_showings(back_on_sale, watch_dates),
                     ),
                     f"{snapshot.film_title} — back on sale",
@@ -958,7 +966,7 @@ class Watcher:
         mention = f"{self.config.mention} " if self.config.mention else ""
         header = (
             f"{mention}🎯 **{snapshot.film_title}** is now bookable on **{days}** "
-            f"({self.target_label})!\n{self.config.target_url}"
+            f"({self.target_label})!\n{self.note_line}{self.config.target_url}"
         )
         # tapping the push notification should land on a ticket page, not the
         # generic film page

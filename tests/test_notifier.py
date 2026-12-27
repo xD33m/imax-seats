@@ -1015,6 +1015,30 @@ def test_only_watch_dates_silences_other_dates(shop_watcher, site):
     assert len(site.posts) == 2
 
 
+def test_alert_note_is_shown_in_every_loud_alert(shop_watcher, site):
+    shop_watcher.config = replace(
+        shop_watcher.config, only_watch_dates=True, alert_note="Codes are in your notes"
+    )
+    shop_watcher.check()
+    for show_id, hour in (("9000002", 15), ("9000003", 19)):
+        site.shop_shows.append(_shop_show(show_id, f"2099-08-14T{hour}:00:00"))
+        shop_watcher.check()
+    shop_watcher.state.showings["2099-08-14T19:00:00"]["sold_out"] = True
+    shop_watcher.check()
+    assert len(site.posts) == 3
+    assert "Back on sale" in site.contents()[2]
+    assert all("\nCodes are in your notes\n" in content for content in site.contents())
+
+
+def test_alert_note_is_left_out_of_ordinary_alerts(shop_watcher, site):
+    shop_watcher.config = replace(shop_watcher.config, alert_note="Codes are in your notes")
+    shop_watcher.check()
+    site.shop_shows.append(_shop_show("9000001", "2099-08-15T19:00:00"))
+    shop_watcher.check()
+    assert len(site.posts) == 1
+    assert "Codes" not in site.contents()[0]
+
+
 def test_only_watch_dates_back_on_sale(shop_watcher, site):
     shop_watcher.config = replace(shop_watcher.config, only_watch_dates=True)
     shop_watcher.notifier = n.Notifier(

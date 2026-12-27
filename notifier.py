@@ -119,6 +119,7 @@ class Config:
     version_title: str = "IMAX"
     version_language: str = "Deutsch"
     watch_dates: tuple[str, ...] = ()  # ISO dates that get their own loud alert
+    only_watch_dates: bool = False  # stay silent about every other date
     mention: str = ""  # prepended to watched-date alerts, e.g. "@everyone"
     interval: int = 120
     max_backoff: int = 1800
@@ -155,6 +156,11 @@ class Config:
         if webhook_url and not webhook_url.startswith("https://"):
             raise ConfigError("DISCORD_WEBHOOK_URL must be an https URL")
 
+        watch_dates = _env_dates("WATCH_DATES")
+        only_watch_dates = _env_bool("ONLY_WATCH_DATES", False)
+        if only_watch_dates and not watch_dates:
+            raise ConfigError("ONLY_WATCH_DATES needs at least one date in WATCH_DATES")
+
         return cls(
             target_url=target_url,
             webhook_url=webhook_url,
@@ -163,7 +169,8 @@ class Config:
             ntfy_token=_env_str("NTFY_TOKEN"),
             version_title=_env_str("VERSION_TITLE", "IMAX"),
             version_language=_env_str("VERSION_LANGUAGE", "Deutsch"),
-            watch_dates=_env_dates("WATCH_DATES"),
+            watch_dates=watch_dates,
+            only_watch_dates=only_watch_dates,
             mention=_env_str("MENTION"),
             interval=_env_int("CHECK_INTERVAL", 120, minimum=15),
             max_backoff=_env_int("MAX_BACKOFF", 1800, minimum=15),
@@ -882,6 +889,13 @@ class Watcher:
         # (message chunks, push title, tap target), delivered in order
         batches: list[tuple[list[str], str, str]] = []
         other_added = [s for s in added if s.date not in newly_watched]
+        # with only_watch_dates, whatever is left to report is on a wanted date,
+        # so it is as urgent as the first alert and links to the ticket page
+        urgent = self.config.only_watch_dates
+        if urgent:
+            other_added = [s for s in other_added if s.date in watch_dates]
+            back_on_sale = [s for s in back_on_sale if s.date in watch_dates]
+        mention = f"{self.config.mention} " if urgent and self.config.mention else ""
         if other_added:
             LOG.info(
                 "%d new showtime(s): %s", len(other_added), [s.starts_at for s in other_added]
@@ -890,14 +904,14 @@ class Watcher:
             batches.append(
                 (
                     chunk_message(
-                        f"🎬 **{snapshot.film_title}** — {len(other_added)} new "
+                        f"{mention}🎬 **{snapshot.film_title}** — {len(other_added)} new "
                         f"{self.target_label} showtime{plural}!\n{self.config.target_url}",
                         format_showings(other_added, watch_dates),
                     ),
                     f"{len(other_added)} new {self.target_label} showtime{plural}",
                     # the film page would not show what only the shop lists
                     next(
-                        (s.url for s in other_added if "/vorstellung/" in s.url),
+                        (s.url for s in other_added if s.url and (urgent or "/vorstellung/" in s.url)),
                         self.config.target_url,
                     ),
                 )
@@ -907,11 +921,11 @@ class Watcher:
             batches.append(
                 (
                     chunk_message(
-                        f"🎟️ Back on sale — **{snapshot.film_title}** ({self.target_label}):",
+                        f"{mention}🎟️ Back on sale — **{snapshot.film_title}** ({self.target_label}):",
                         format_showings(back_on_sale, watch_dates),
                     ),
                     f"{snapshot.film_title} — back on sale",
-                    self.config.target_url,
+                    next((s.url for s in back_on_sale if urgent and s.url), self.config.target_url),
                 )
             )
         if gone:
@@ -925,7 +939,9 @@ class Watcher:
 
         if batches:
             for messages, title, click_url in batches:
-                if not self.notifier.send_all(messages, title=title, click_url=click_url):
+                if not self.notifier.send_all(
+                    messages, bool(mention), title=title, click_url=click_url, priority=urgent
+                ):
                     # keep the old state so the next cycle retries the alert
                     LOG.error("notification failed, will retry next cycle")
                     return

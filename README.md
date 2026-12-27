@@ -137,6 +137,7 @@ list.
 | `WATCH_DATES` | — | Dates that get their own alert, e.g. `16.08.2026,22.08.2026` |
 | `ONLY_WATCH_DATES` | `false` | Stay silent about every other date, and make every showtime alert loud |
 | `MENTION` | — | Prefix for watched-date alerts, e.g. `@everyone` |
+| `ALERT_NOTE` | — | Reminder to yourself shown in the loud alerts (nothing secret, ntfy topics are public) |
 | `CHECK_INTERVAL` | `120` | Seconds between checks (minimum 15) |
 | `STATE_FILE` | `state.json` | Where already-announced showtimes are stored |
 | `HEALTH_FILE` | — | Touched after each successful check, for the Docker healthcheck |

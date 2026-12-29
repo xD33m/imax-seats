@@ -221,7 +221,9 @@ through `Notifier`, which fans out to the `DiscordChannel` and `NtfyChannel`.
   reliably. The watcher looks up the showtimes that the film page lists and takes
   every other show with the same film, hall and language. Until the film page
   lists at least one showtime of the version, the shop cannot be matched.
-- **Ticket shop outages.** If the shop cannot be read, the film page is still
+- **Ticket shop outages.** The cinema's shop is a branded copy of
+  [kinoheld.de](https://www.kinoheld.de). If its own address fails, the same
+  programme is read from there and alerts link there. If the shop cannot be read, the film page is still
   checked, and one warning is sent after `FAILURE_ALERT_AFTER` failures.
 - **Tied to one site's markup.** Parsing relies on Traumpalast's
   `h4.version` / `.day-time` / `<time datetime>` structure. A redesign of the

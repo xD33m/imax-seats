@@ -330,6 +330,8 @@ def parse_page(html: str, base_url: str, title: str, language: str) -> PageSnaps
 # --------------------------------------------------------------------------
 
 TICKET_ID = re.compile(r"/(?:TICKET|vorstellung)/(\d+)")
+# the cinema's shop is a branded copy of this one: same shows, IDs and paths
+FALLBACK_SHOP = "https://www.kinoheld.de"
 CINEMA_PATH = re.compile(r"cinemaPath:\s*'([^']+)'")
 
 
@@ -425,15 +427,37 @@ class BookingShop:
         response.raise_for_status()
         return response
 
-    def _get_shows(self, base_url: str, cinema_id: str) -> list[dict]:
-        return self._get(
-            f"{base_url}/ajax/getShowsForCinemas",
-            params={"cinemaIds[]": cinema_id, "lang": "de"},
-        ).json()["shows"]
+    def _get_shows(self, base_url: str, cinema_id: str) -> tuple[str, list[dict]]:
+        """The cinema's shows, and the address of the shop that answered."""
+
+        def get(url: str) -> list[dict]:
+            return self._get(
+                f"{url}/ajax/getShowsForCinemas",
+                params={"cinemaIds[]": cinema_id, "lang": "de"},
+            ).json()["shows"]
+
+        try:
+            return base_url, get(base_url)
+        except (requests.RequestException, KeyError, TypeError) as exc:
+            if not FALLBACK_SHOP or base_url == FALLBACK_SHOP:
+                raise
+            LOG.warning("%s failed (%s), trying %s", base_url, exc, FALLBACK_SHOP)
+            return FALLBACK_SHOP, get(FALLBACK_SHOP)
+
+    def _match(self, snapshot: PageSnapshot, cinema_id: str, shows: Sequence[dict]) -> frozenset[tuple]:
+        try:
+            return match_booking_version(snapshot, shows)
+        except BookingError as exc:
+            if self.version is None or self.version.cinema_id != cinema_id:
+                raise
+            LOG.warning("%s, using what an earlier check learned", exc)
+            return self.version.signatures
 
     def _find_cinema_path(self, snapshot: PageSnapshot) -> str:
         """The shop's name for the cinema; only the ticket pages mention it."""
-        ticket_page = next(s.url for s in snapshot.showings if s.url)
+        ticket_page = next((s.url for s in snapshot.showings if s.url), "")
+        if not ticket_page:
+            raise BookingError("the film page links to no ticket page")
         match = CINEMA_PATH.search(decode_response(self._get(ticket_page)))
         if match is None:
             raise BookingError("the ticket page does not name the cinema")
@@ -443,16 +467,19 @@ class BookingShop:
         """Showtimes of the watched version that the film page does not list."""
         shop = urlsplit(snapshot.session_url)
         cinema_id = parse_qs(shop.query).get("cinemaId", [""])[0]
-        if not cinema_id:
+        if cinema_id:
+            base_url = f"{shop.scheme}://{shop.netloc}"
+        elif self.version:
+            base_url, cinema_id = self.version.base_url, self.version.cinema_id
+        else:
             raise BookingError("the film page does not link to the ticket shop")
-        base_url = f"{shop.scheme}://{shop.netloc}"
 
         with _booking_errors():
-            shows = self._get_shows(base_url, cinema_id)
+            base_url, shows = self._get_shows(base_url, cinema_id)
             version = ShopVersion(
                 base_url=base_url,
                 cinema_id=cinema_id,
-                signatures=match_booking_version(snapshot, shows),
+                signatures=self._match(snapshot, cinema_id, shows),
                 cinema_path=self.version.cinema_path if self.version else "",
             )
             new = self._new_shows(version, shows, {s.starts_at for s in snapshot.showings})
@@ -478,7 +505,8 @@ class BookingShop:
         if version is None:
             raise BookingError("the watched version is not known in the ticket shop yet")
         with _booking_errors():
-            shows = self._get_shows(version.base_url, version.cinema_id)
+            base_url, shows = self._get_shows(version.base_url, version.cinema_id)
+            version = replace(version, base_url=base_url)
             return [self._showing(version, show) for show in self._new_shows(version, shows, set(known))]
 
     @staticmethod
@@ -530,6 +558,7 @@ def fetch(session: requests.Session, config: Config) -> PageSnapshot:
 
 def build_session(config: Config) -> requests.Session:
     session = requests.Session()
+    session.max_redirects = 5  # a redirect loop should fail quickly
     session.headers.update(
         {
             "User-Agent": config.user_agent,

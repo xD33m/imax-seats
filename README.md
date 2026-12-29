@@ -47,7 +47,8 @@ A date you are trying to book (`WATCH_DATES`) gets its own alert, with a
   `IMAX (Originalversion)`.
 - **Early showtimes.** The cinema's ticket shop (kinoheld) lists showtimes, and
   sells seats for them, days before the film page shows them. The watcher checks
-  both, so an alert does not wait for the film page.
+  both, so an alert does not wait for the film page, and keeps checking the shop
+  while the cinema's website is down.
 - **Only the diff.** Showtimes are keyed by start time and persisted to a state
   file, so restarts and changed ticket IDs do not cause duplicate alerts.
 - **Watched dates.** A watched date is announced the first time it appears on
@@ -205,7 +206,12 @@ through `Notifier`, which fans out to the `DiscordChannel` and `NtfyChannel`.
 
 - **Failures do not lose alerts.** If no channel accepts a message, the state
   file is not advanced, so the same showtimes are reported on the next check.
-- **Backoff.** Repeated failures back off exponentially up to `MAX_BACKOFF`, and
+- **Website outages.** The shop runs separately from the cinema's website. Every
+  successful check stores how the shop lists the watched version, so during an
+  outage the shop is still checked at the normal pace, also after a restart. The
+  one warning per outage says so. This needs one successful check beforehand.
+  Until the website is back, no showtime counts as removed.
+- **Backoff.** If neither can be checked, repeated failures back off exponentially up to `MAX_BACKOFF`, and
   only one warning is posted per outage, followed by a recovery message.
 - **Encoding.** The Traumpalast server declares `charset=utf-8` but actually
   sends cp1252; the page is decoded defensively rather than trusting either.

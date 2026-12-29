@@ -374,7 +374,7 @@ class FakeSite:
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if "/TICKET/" in self.path:
+                if "/TICKET/" in self.path and site.status == 200:
                     body = b"<script>var s = {cinemaPath:'kino-ort/palast'};</script>"
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(body)))
@@ -1062,7 +1062,7 @@ def test_only_watch_dates_back_on_sale(shop_watcher, site):
 def test_unrecognisable_version_is_an_error():
     page = n.parse_page(PAGE_HTML, BASE_URL, "IMAX", "Deutsch")
     with pytest.raises(n.BookingError):
-        n.match_booking_shows(page, [_shop_show("1", "2099-08-14T19:00:00")])
+        n.match_booking_version(page, [_shop_show("1", "2099-08-14T19:00:00")])
 
 
 def test_push_for_an_unlisted_showtime_opens_the_shop(shop_watcher, site):
@@ -1073,3 +1073,125 @@ def test_push_for_an_unlisted_showtime_opens_the_shop(shop_watcher, site):
     site.shop_shows.append(_shop_show("9000002", "2099-08-15T19:00:00"))
     shop_watcher.check()
     assert site.posts[0]["click"].endswith("/vorstellung/9000002?mode=widget")
+
+
+# --------------------------------------------------------------------------
+# the cinema's website is down, the ticket shop is not
+# --------------------------------------------------------------------------
+
+
+def _cycle(watcher) -> float | None:
+    """One round of the run loop; returns the delay after a failed check."""
+    try:
+        watcher.check()
+    except Exception as exc:  # noqa: BLE001
+        return watcher.on_failure(exc)
+    watcher.on_success()
+    return None
+
+
+def _restarted(watcher, **changes):
+    config = replace(watcher.config, **changes)
+    return n.Watcher(config, watcher.notifier, watcher.session)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_shop_alerts_while_the_website_is_down(shop_watcher, site, restart):
+    _cycle(shop_watcher)
+    site.status = 502
+    watcher = _restarted(shop_watcher) if restart else shop_watcher
+    _cycle(watcher)
+    assert site.posts == []
+
+    site.shop_shows.append(_shop_show("9000001", "2099-08-14T19:00:00"))
+    site.shop_shows.append(_shop_show("9000002", "2099-08-14T21:00:00", language="original"))
+    _cycle(watcher)
+    assert "now bookable" in site.contents()[0]
+    assert "/kino-ort/palast/vorstellung/9000001?mode=widget" in site.contents()[0]
+    assert "9000002" not in site.contents()[0]
+
+
+def test_nothing_is_announced_again_after_a_website_outage(shop_watcher, site):
+    site.shop_shows.append(_shop_show("9000001", "2099-08-14T19:00:00"))
+    _cycle(shop_watcher)
+    known = dict(shop_watcher.state.showings)
+    site.posts.clear()
+
+    site.status = 502
+    site.shop_shows = site.shop_shows[-1:]  # the page's shows have started by now
+    _cycle(shop_watcher)
+    assert shop_watcher.state.showings == known
+
+    site.status = 200
+    site.shop_shows = _listed_shows() + site.shop_shows
+    _cycle(shop_watcher)
+    assert site.posts == []
+    assert shop_watcher.state.showings == known
+
+
+def test_website_outage_warns_once_and_keeps_the_pace(shop_watcher, site, tmp_path):
+    watcher = _restarted(shop_watcher, health_file=tmp_path / "health")
+    _cycle(watcher)
+    (tmp_path / "health").unlink()
+
+    site.status = 502
+    assert [_cycle(watcher) for _ in range(5)] == [watcher.config.interval] * 5
+    assert (tmp_path / "health").exists()
+    assert len(site.posts) == 1
+    assert "still being checked" in site.contents()[0]
+
+    site.status = 200
+    _cycle(watcher)
+    assert len(site.posts) == 2
+    assert "back online" in site.contents()[1]
+
+
+def test_backoff_starts_when_the_shop_fails_too(shop_watcher, site):
+    _cycle(shop_watcher)
+    interval = shop_watcher.config.interval
+    site.status = 502
+    for _ in range(3):
+        _cycle(shop_watcher)
+    site.shop_status = 500
+    assert [_cycle(shop_watcher) for _ in range(3)] == [interval, interval * 2, interval * 4]
+    assert "ticket shop cannot be checked" in site.contents()[-1]
+
+
+def test_failed_alert_is_retried_while_the_website_is_down(shop_watcher, site):
+    _cycle(shop_watcher)
+    site.status = 502
+    site.shop_shows.append(_shop_show("9000001", "2099-08-14T19:00:00"))
+    site.webhook_status = 500
+    _cycle(shop_watcher)
+    site.webhook_status = 204
+    _cycle(shop_watcher)
+    assert any("now bookable" in c for c in site.contents())
+
+
+def test_maintenance_page_does_not_stop_the_shop_check(shop_watcher, site):
+    _cycle(shop_watcher)
+    site.body = b"<h1>Wartungsarbeiten</h1>"
+    site.shop_shows.append(_shop_show("9000001", "2099-08-14T19:00:00"))
+    _cycle(shop_watcher)
+    assert "Wartungsarbeiten" not in site.contents()[0]
+    assert "now bookable" in site.contents()[0]
+
+
+def test_shop_details_of_another_version_are_not_used(shop_watcher, site):
+    _cycle(shop_watcher)
+    site.status = 502
+    other = _restarted(shop_watcher, version_title="Standardfassung")
+    with pytest.raises(n.requests.HTTPError):
+        other.check()
+
+
+def test_state_file_of_an_older_version_learns_the_shop(shop_watcher, site):
+    _cycle(shop_watcher)
+    path = shop_watcher.config.state_file
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["shop"], data["shop_target"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    _cycle(_restarted(shop_watcher))  # nothing changed, but the shop is stored
+    assert json.loads(path.read_text(encoding="utf-8"))["shop"]["cinema_path"] == "kino-ort/palast"
+    assert site.posts == []

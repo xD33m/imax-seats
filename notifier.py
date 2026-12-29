@@ -7,7 +7,8 @@ original-language IMAX version) and posts to a Discord webhook as soon as
 showtimes appear that it has not seen before.
 
 Showtimes can be booked in the cinema's ticket shop (kinoheld) days before the
-film page lists them, so the shop's public programme is checked as well.
+film page lists them, so the shop's public programme is checked as well. That
+also works while the cinema's website is down.
 
 Seen showtimes are persisted to disk, so a restart does not re-announce
 everything.
@@ -26,7 +27,8 @@ import sys
 import threading
 import time
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -335,6 +337,50 @@ class BookingError(Exception):
     """The ticket shop's programme could not be read or matched."""
 
 
+class PageUnavailable(Exception):
+    """The film page could not be read, but the ticket shop was checked."""
+
+
+@dataclass(frozen=True)
+class ShopVersion:
+    """Where the shop lists the watched version.
+
+    Learned while the film page is up and kept in the state file, so that the
+    shop can still be checked when the page is down.
+    """
+
+    base_url: str
+    cinema_id: str
+    signatures: frozenset[tuple]  # see _signature()
+    cinema_path: str = ""  # "" until a ticket page could be read
+
+    def to_json(self) -> dict:
+        return {
+            "base_url": self.base_url,
+            "cinema_id": self.cinema_id,
+            "cinema_path": self.cinema_path,
+            "signatures": sorted(
+                ([movie, hall, sorted(languages)] for movie, hall, languages in self.signatures),
+                key=str,
+            ),
+        }
+
+    @classmethod
+    def from_json(cls, data: object) -> ShopVersion | None:
+        try:
+            return cls(
+                base_url=data["base_url"],
+                cinema_id=data["cinema_id"],
+                cinema_path=data["cinema_path"],
+                signatures=frozenset(
+                    (movie, hall, frozenset(languages))
+                    for movie, hall, languages in data["signatures"]
+                ),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+
 def _ticket_id(url: str) -> str:
     match = TICKET_ID.search(url)
     return match[1] if match else ""
@@ -350,8 +396,8 @@ def _signature(show: dict) -> tuple:
     return show["movieId"], show["auditoriumId"], frozenset(languages)
 
 
-def match_booking_shows(snapshot: PageSnapshot, shows: Sequence[dict]) -> list[dict]:
-    """Return the shop's shows of the watched version.
+def match_booking_version(snapshot: PageSnapshot, shows: Sequence[dict]) -> frozenset[tuple]:
+    """Return the signatures of the watched version in the shop.
 
     The version is recognised by the showtimes that the film page does list:
     both sides use the same ticket IDs. Shows that look like one of the page's
@@ -363,31 +409,35 @@ def match_booking_shows(snapshot: PageSnapshot, shows: Sequence[dict]) -> list[d
     wanted = own - other
     if not wanted:
         raise BookingError("could not recognise the watched version in the ticket shop")
-    return [s for s in shows if _signature(s) in wanted]
+    return frozenset(wanted)
 
 
 class BookingShop:
     """The kinoheld shop behind the cinema's ticket pages."""
 
-    def __init__(self, session: requests.Session, timeout: int):
+    def __init__(self, session: requests.Session, timeout: int, version: ShopVersion | None = None):
         self.session = session
         self.timeout = timeout
-        self.cinema_path = ""
+        self.version = version  # as of the last successful match
 
     def _get(self, url: str, **kwargs) -> requests.Response:
         response = self.session.get(url, timeout=self.timeout, **kwargs)
         response.raise_for_status()
         return response
 
+    def _get_shows(self, base_url: str, cinema_id: str) -> list[dict]:
+        return self._get(
+            f"{base_url}/ajax/getShowsForCinemas",
+            params={"cinemaIds[]": cinema_id, "lang": "de"},
+        ).json()["shows"]
+
     def _find_cinema_path(self, snapshot: PageSnapshot) -> str:
         """The shop's name for the cinema; only the ticket pages mention it."""
-        if not self.cinema_path:
-            ticket_page = next(s.url for s in snapshot.showings if s.url)
-            match = CINEMA_PATH.search(decode_response(self._get(ticket_page)))
-            if match is None:
-                raise BookingError("the ticket page does not name the cinema")
-            self.cinema_path = match[1]
-        return self.cinema_path
+        ticket_page = next(s.url for s in snapshot.showings if s.url)
+        match = CINEMA_PATH.search(decode_response(self._get(ticket_page)))
+        if match is None:
+            raise BookingError("the ticket page does not name the cinema")
+        return match[1]
 
     def unlisted_showings(self, snapshot: PageSnapshot) -> list[Showing]:
         """Showtimes of the watched version that the film page does not list."""
@@ -397,38 +447,76 @@ class BookingShop:
             raise BookingError("the film page does not link to the ticket shop")
         base_url = f"{shop.scheme}://{shop.netloc}"
 
-        try:
-            data = self._get(
-                f"{base_url}/ajax/getShowsForCinemas",
-                params={"cinemaIds[]": cinema_id, "lang": "de"},
-            ).json()
-            matches = match_booking_shows(snapshot, data["shows"])
-            listed = {s.starts_at for s in snapshot.showings}
-            new = [
-                (f"{show['date']}T{show['time']}:00", show)
-                for show in matches
-                # the shop keeps listing today's shows after they have started
-                if show["id"] not in snapshot.ticket_ids
-                and show["timestamp"] / 1000 > time.time()
-            ]
-            new = [(starts_at, show) for starts_at, show in new if starts_at not in listed]
-            if not new:
-                return []
-            path = self._find_cinema_path(snapshot)
-            return [
-                Showing(
-                    starts_at=starts_at,
-                    time_label=show["time"],
-                    url=f"{base_url}/{path}/vorstellung/{show['id']}?mode=widget",
-                    soldrate="unknown",
-                    sold_out=False,
-                )
-                for starts_at, show in new
-            ]
-        except requests.RequestException as exc:
-            raise BookingError(f"ticket shop request failed: {exc}") from exc
-        except (KeyError, TypeError, ValueError) as exc:
-            raise BookingError(f"unexpected answer from the ticket shop: {exc!r}") from exc
+        with _booking_errors():
+            shows = self._get_shows(base_url, cinema_id)
+            version = ShopVersion(
+                base_url=base_url,
+                cinema_id=cinema_id,
+                signatures=match_booking_version(snapshot, shows),
+                cinema_path=self.version.cinema_path if self.version else "",
+            )
+            new = self._new_shows(version, shows, {s.starts_at for s in snapshot.showings})
+            new = [show for show in new if show["id"] not in snapshot.ticket_ids]
+            if not version.cinema_path:
+                # looked up even when there is nothing to link to yet, because
+                # the ticket pages go down together with the film page
+                try:
+                    version = replace(version, cinema_path=self._find_cinema_path(snapshot))
+                except (BookingError, requests.RequestException) as exc:
+                    if new:
+                        raise
+                    LOG.warning("could not look up the cinema's path in the shop: %s", exc)
+            self.version = version
+            return [self._showing(version, show) for show in new]
+
+    def new_showings(self, known: Iterable[str]) -> list[Showing]:
+        """Showtimes that do not start at one of the ``known`` times.
+
+        Needs only what an earlier check learned, not the film page.
+        """
+        version = self.version
+        if version is None:
+            raise BookingError("the watched version is not known in the ticket shop yet")
+        with _booking_errors():
+            shows = self._get_shows(version.base_url, version.cinema_id)
+            return [self._showing(version, show) for show in self._new_shows(version, shows, set(known))]
+
+    @staticmethod
+    def _new_shows(version: ShopVersion, shows: Sequence[dict], known: set[str]) -> list[dict]:
+        return [
+            show
+            for show in shows
+            if _signature(show) in version.signatures
+            and _starts_at(show) not in known
+            # the shop keeps listing today's shows after they have started
+            and show["timestamp"] / 1000 > time.time()
+        ]
+
+    @staticmethod
+    def _showing(version: ShopVersion, show: dict) -> Showing:
+        path = version.cinema_path
+        return Showing(
+            starts_at=_starts_at(show),
+            time_label=show["time"],
+            url=f"{version.base_url}/{path}/vorstellung/{show['id']}?mode=widget" if path else "",
+            soldrate="unknown",
+            sold_out=False,
+        )
+
+
+def _starts_at(show: dict) -> str:
+    return f"{show['date']}T{show['time']}:00"
+
+
+@contextmanager
+def _booking_errors():
+    """Turn whatever goes wrong while reading the shop into a BookingError."""
+    try:
+        yield
+    except requests.RequestException as exc:
+        raise BookingError(f"ticket shop request failed: {exc}") from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BookingError(f"unexpected answer from the ticket shop: {exc!r}") from exc
 
 
 def fetch(session: requests.Session, config: Config) -> PageSnapshot:
@@ -477,6 +565,11 @@ class State:
     showings: dict[str, dict] = field(default_factory=dict)
     announced_dates: set[str] = field(default_factory=set)
     known: bool = False  # False until a first successful check was stored
+    film_title: str = ""
+    url: str = ""
+    # the watched version in the ticket shop, and the settings it was learned with
+    shop: ShopVersion | None = None
+    shop_target: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> State:
@@ -499,6 +592,10 @@ class State:
         state.showings = showings
         announced = data.get("announced_dates")
         state.announced_dates = set(announced) if isinstance(announced, list) else set()
+        state.film_title = data.get("film_title") or "Film"
+        state.url = data.get("url") or ""
+        state.shop = ShopVersion.from_json(data.get("shop"))
+        state.shop_target = data.get("shop_target") or []
         state.known = True
         LOG.info("loaded %d known showtime(s) from %s", len(showings), path)
         return state
@@ -509,13 +606,20 @@ class State:
             for s in showings
         }
         self.known = True
+        self.film_title = film_title
+        self.url = url
+        self.write()
+
+    def write(self) -> None:
         payload = {
             "state_version": STATE_VERSION,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
-            "film_title": film_title,
-            "url": url,
+            "film_title": self.film_title,
+            "url": self.url,
             "announced_dates": sorted(self.announced_dates),
             "showings": self.showings,
+            "shop": self.shop.to_json() if self.shop else None,
+            "shop_target": self.shop_target,
         }
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -775,9 +879,13 @@ class Watcher:
         self.session = session
         self.state = State.load(config.state_file)
         self.failures = 0
+        self.backoff_failures = 0  # like failures, but only without any working source
         self.failure_alerted = False
         self.missing_version_logged = False
-        self.booking = BookingShop(session, config.timeout) if config.check_booking else None
+        self.shop_target = [config.target_url, config.version_title, config.version_language]
+        # what was learned for another film or version is of no use
+        shop = self.state.shop if self.state.shop_target == self.shop_target else None
+        self.booking = BookingShop(session, config.timeout, shop) if config.check_booking else None
         self.booking_failures = 0
         self.last_heartbeat = time.monotonic()
 
@@ -800,43 +908,97 @@ class Watcher:
         try:
             extra = self.booking.unlisted_showings(snapshot)
         except BookingError as exc:
-            self.booking_failures += 1
-            LOG.warning("ticket shop check failed (%d in a row): %s", self.booking_failures, exc)
-            if self.booking_failures == self.config.failure_alert_after:
-                self.notifier.send(
-                    "⚠️ IMAX watcher: the ticket shop cannot be checked, so new "
-                    f"showtimes may be reported late.\n`{exc}`",
-                    title="IMAX watcher: ticket shop check failing",
-                )
+            self.on_booking_failure(exc)
             extra = self.known_unlisted(snapshot)
         else:
-            if self.booking_failures >= self.config.failure_alert_after:
-                self.notifier.send(
-                    "✅ IMAX watcher can check the ticket shop again.",
-                    title="IMAX watcher: ticket shop check recovered",
-                )
-            self.booking_failures = 0
+            self.on_booking_success()
+            self.remember_shop()
         snapshot.showings = sorted(snapshot.showings + extra, key=lambda s: s.starts_at)
+
+    def shop_only_snapshot(self) -> PageSnapshot | None:
+        """The known showtimes plus the shop's new ones, without the film page.
+
+        Nothing counts as gone, because the shop alone cannot tell: every known
+        showtime stays, also one that has started, since the film page may still
+        list it afterwards. None when the shop cannot be checked either.
+        """
+        if self.booking is None or self.booking.version is None or not self.state.known:
+            return None
+        try:
+            new = self.booking.new_showings(self.state.showings)
+        except BookingError as exc:
+            self.on_booking_failure(exc)
+            return None
+        self.on_booking_success()
+        known = [self.known_showing(starts_at) for starts_at in self.state.showings]
+        return PageSnapshot(
+            film_title=self.state.film_title,
+            showings=sorted(known + new, key=lambda s: s.starts_at),
+            version_found=True,
+        )
+
+    def remember_shop(self) -> None:
+        """Persist what the shop check learned, for when the film page is down."""
+        if self.state.shop == self.booking.version and self.state.shop_target == self.shop_target:
+            return
+        self.state.shop = self.booking.version
+        self.state.shop_target = self.shop_target
+        if self.state.known:  # otherwise the baseline is about to be saved
+            self.state.write()
+
+    def on_booking_failure(self, exc: BookingError) -> None:
+        self.booking_failures += 1
+        LOG.warning("ticket shop check failed (%d in a row): %s", self.booking_failures, exc)
+        if self.booking_failures == self.config.failure_alert_after:
+            self.notifier.send(
+                "⚠️ IMAX watcher: the ticket shop cannot be checked, so new "
+                f"showtimes may be reported late.\n`{exc}`",
+                title="IMAX watcher: ticket shop check failing",
+            )
+
+    def on_booking_success(self) -> None:
+        if self.booking_failures >= self.config.failure_alert_after:
+            self.notifier.send(
+                "✅ IMAX watcher can check the ticket shop again.",
+                title="IMAX watcher: ticket shop check recovered",
+            )
+        self.booking_failures = 0
+
+    def known_showing(self, starts_at: str) -> Showing:
+        """A showtime as the state file remembers it."""
+        known = self.state.showings[starts_at]
+        return Showing(
+            starts_at=starts_at,
+            time_label=starts_at[11:16],
+            url=known.get("url", ""),
+            soldrate=known.get("soldrate", "unknown"),
+            sold_out=known.get("sold_out", False),
+        )
 
     def known_unlisted(self, snapshot: PageSnapshot) -> list[Showing]:
         """Future showtimes from the state file that the film page does not list."""
         listed = {s.starts_at for s in snapshot.showings}
         now = datetime.now().isoformat(timespec="seconds")
         return [
-            Showing(
-                starts_at=starts_at,
-                time_label=starts_at[11:16],
-                url=known.get("url", ""),
-                soldrate=known.get("soldrate", "unknown"),
-                sold_out=known.get("sold_out", False),
-            )
-            for starts_at, known in self.state.showings.items()
+            self.known_showing(starts_at)
+            for starts_at in self.state.showings
             if starts_at not in listed and starts_at > now
         ]
 
     def check(self) -> None:
-        """One poll cycle. Raises on network/parse trouble."""
-        snapshot = fetch(self.session, self.config)
+        """One poll cycle. Raises on network/parse trouble.
+
+        Raises PageUnavailable when only the ticket shop could be checked;
+        alerts for what it lists have been sent by then.
+        """
+        try:
+            snapshot = fetch(self.session, self.config)
+        except requests.RequestException as exc:
+            shop_snapshot = self.shop_only_snapshot()
+            if shop_snapshot is None:
+                raise
+            self.process(shop_snapshot)
+            raise PageUnavailable(f"{type(exc).__name__}: {exc}") from exc
 
         if not snapshot.version_found:
             if not self.missing_version_logged:
@@ -845,11 +1007,18 @@ class Watcher:
                     self.target_label,
                 )
                 self.missing_version_logged = True
+            # also what a maintenance page looks like, so do not rely on it
+            shop_snapshot = self.shop_only_snapshot()
+            if shop_snapshot is not None:
+                self.process(shop_snapshot)
             return
         self.missing_version_logged = False
         if self.booking is not None:
             self.add_booking_showings(snapshot)
+        self.process(snapshot)
 
+    def process(self, snapshot: PageSnapshot) -> None:
+        """Send the alerts for what changed and store the new state."""
         added, back_on_sale, gone = diff(self.state, snapshot.showings)
         watch_dates = self.config.watch_dates
 
@@ -983,6 +1152,7 @@ class Watcher:
         if self.failure_alerted:
             self.notifier.send("✅ IMAX watcher is back online.", title="IMAX watcher recovered")
         self.failures = 0
+        self.backoff_failures = 0
         self.failure_alerted = False
         self.touch_health_file()
 
@@ -1001,14 +1171,28 @@ class Watcher:
     def on_failure(self, exc: Exception) -> float:
         self.failures += 1
         LOG.error("check failed (%d in a row): %s", self.failures, exc)
+        shop_checked = isinstance(exc, PageUnavailable)
         if self.failures >= self.config.failure_alert_after and not self.failure_alerted:
             self.failure_alerted = True
-            self.notifier.send(
-                f"⚠️ IMAX watcher: {self.failures} failed checks in a row.\n"
-                f"`{type(exc).__name__}: {exc}`",
-                title="IMAX watcher is failing",
-            )
-        backoff = self.config.interval * (2 ** min(self.failures - 1, 6))
+            if shop_checked:
+                self.notifier.send(
+                    "⚠️ IMAX watcher: the cinema's website is down. The ticket shop is "
+                    f"still being checked, so alerts keep working.\n`{exc}`",
+                    title="Cinema website is down, ticket shop still checked",
+                )
+            else:
+                self.notifier.send(
+                    f"⚠️ IMAX watcher: {self.failures} failed checks in a row.\n"
+                    f"`{type(exc).__name__}: {exc}`",
+                    title="IMAX watcher is failing",
+                )
+        if shop_checked:
+            # the watcher still does its job, so it keeps its pace
+            self.backoff_failures = 0
+            self.touch_health_file()
+            return self.config.interval
+        self.backoff_failures += 1
+        backoff = self.config.interval * (2 ** min(self.backoff_failures - 1, 6))
         return min(backoff, self.config.max_backoff)
 
     def maybe_heartbeat(self) -> None:

@@ -370,6 +370,8 @@ class FakeSite:
                 if self.path.startswith("/ajax/getShowsForCinemas"):
                     body = json.dumps({"shows": site.shop_shows}).encode()
                     self.send_response(site.shop_status)
+                    if site.shop_status == 301:  # an endless loop
+                        self.send_header("Location", self.path)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -425,6 +427,12 @@ class FakeSite:
 
     def stop(self):
         self.server.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def no_fallback_shop(monkeypatch):
+    """Keep the suite off the real kinoheld.de."""
+    monkeypatch.setattr(n, "FALLBACK_SHOP", "")
 
 
 @pytest.fixture
@@ -1195,3 +1203,66 @@ def test_state_file_of_an_older_version_learns_the_shop(shop_watcher, site):
     _cycle(_restarted(shop_watcher))  # nothing changed, but the shop is stored
     assert json.loads(path.read_text(encoding="utf-8"))["shop"]["cinema_path"] == "kino-ort/palast"
     assert site.posts == []
+
+
+# --------------------------------------------------------------------------
+# the cinema's own shop address fails, kinoheld.de does not
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fallback(monkeypatch):
+    fake = FakeSite()
+    fake.shop_shows = _listed_shows()
+    monkeypatch.setattr(n, "FALLBACK_SHOP", f"http://127.0.0.1:{fake.port}")
+    yield fake
+    fake.stop()
+
+
+@pytest.mark.parametrize("page_status", [200, 502])
+@pytest.mark.parametrize("shop_status", [301, 500])
+def test_fallback_shop_takes_over(shop_watcher, site, fallback, page_status, shop_status):
+    _cycle(shop_watcher)
+    site.status, site.shop_status = page_status, shop_status
+    _cycle(shop_watcher)
+    assert site.posts == []
+
+    fallback.shop_shows.append(_shop_show("9000001", "2099-08-14T19:00:00"))
+    _cycle(shop_watcher)
+    assert "now bookable" in site.contents()[0]
+    assert f"{n.FALLBACK_SHOP}/kino-ort/palast/vorstellung/9000001" in site.contents()[0]
+    assert shop_watcher.booking_failures == 0
+
+
+def test_returning_page_with_a_broken_shop_keeps_the_fallback(shop_watcher, site, fallback):
+    """The stored shop is the fallback, and the page points to the broken one again."""
+    _cycle(shop_watcher)
+    site.shop_status = 301
+    _cycle(shop_watcher)
+    assert shop_watcher.state.shop.base_url == n.FALLBACK_SHOP
+
+    watcher = _restarted(shop_watcher)
+    fallback.shop_shows.append(_shop_show("9000001", "2099-08-14T19:00:00"))
+    _cycle(watcher)
+    assert "now bookable" in site.contents()[0]
+
+
+def test_both_shops_failing_still_warns(shop_watcher, site, fallback):
+    _cycle(shop_watcher)
+    site.shop_status = fallback.shop_status = 500
+    for _ in range(3):
+        _cycle(shop_watcher)
+    assert len(site.posts) == 1
+    assert "ticket shop cannot be checked" in site.contents()[0]
+
+
+@pytest.mark.parametrize("change", ["no shop link", "other ticket IDs"])
+def test_changed_film_page_uses_the_stored_shop(shop_watcher, site, change):
+    _cycle(shop_watcher)
+    if change == "no shop link":
+        site.body = site.body.replace(b"data-loginstate", b"data-gone")
+    else:
+        site.body = re.sub(rb"/TICKET/(\d+)", rb"/TICKET/99\1", site.body)
+    site.shop_shows.append(_shop_show("9000001", "2099-08-14T19:00:00"))
+    _cycle(shop_watcher)
+    assert "now bookable" in site.contents()[0]
